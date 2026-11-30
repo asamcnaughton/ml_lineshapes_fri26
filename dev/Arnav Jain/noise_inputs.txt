@@ -1,0 +1,8 @@
+# add_noise.py inputs (key: value, # comments). Every (snr_poisson, snr_white) pair is run; output never overwrites.
+path: ../lineshape_data                      # folder holding the batch zips (read without unzipping)
+files: batch13_Ox_K.zip                                 # all, or e.g. batch13_Ox_K.zip, batch14_Ox_K
+snr_poisson: 25, 100                         # total photons N = snr_poisson^2 (all lines), then Poisson noise
+snr_white: 100, none                          # then white noise, sigma/bin = N / (snr_white * sqrt(Nbins)); none = off
+draws: 1                                     # noise realizations per spectrum
+seed: 0
+out: artifacts/noisy                         # noisy spectra written here (gitignored)

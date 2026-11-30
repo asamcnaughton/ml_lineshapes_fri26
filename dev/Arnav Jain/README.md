@@ -1,213 +1,160 @@
-# Lineshape inference
+# Reading plasma conditions from noisy X-ray lineshapes
 
-Implementation lives in `dev/Arnav Jain`; original input files in
-`dev/ml_lineshapes_fri26` are read without modification.
+Given one noisy oxygen K-shell spectrum (Ka + Kb windows, 2,621 bins), the code returns a best guess for
+**electron density, electron temperature, and the dominant charge stage**.
 
-## Updated data
+## The short answer
 
-The October 13, 2026 update contains:
+| Question | Answer |
+|---|---|
+| Which model is best? | **A blend of CNN + random forest** (round 2, below). On its own, the CNN wins when data are noisy (SNR ≲ 100) and the forest wins when they are clean. |
+| Is the classifier → specialists idea worth it? | **Implemented and tested: it works, but it does not beat one plain random forest.** Even handing the specialists the *true* charge stage gave no gain (see below). |
+| Does a log y-axis help? | **Not for random forests (provably identical), and not for the CNN either:** linear was equal or better. |
+| How accurate is it? | Density within **~13 %** and temperature within **~9–10 %** at only ~600 photons (SNR 25). Within **~5 % / ~3 %** at SNR 100. |
 
-- `O6_He_lines_1000.npz`: `lines` has shape `(1000, 2, 500)`. Channel 0 is
-  wavelength and channel 1 is linear intensity. The archive also contains
-  `ne_te` with shape `(1000, 2)`.
-- `O6_He_NeTe_pairs.npy`: the updated external density/temperature labels,
-  shape `(1000, 2)`. They exactly match `ne_te` row-for-row.
-- **All 1,000 spectra and parameter rows are now used. No rows are discarded.**
+Errors below are in **dex** (powers of ten): 0.01 dex ≈ 2.3 %, 0.05 dex ≈ 12 %, 0.1 dex ≈ 26 %. The parameters span
+3 dex in density (1e20–1e23 cm⁻³) and 1.6 dex in temperature (25–1000 eV), so "always guess the middle" scores 0.75 / 0.40 dex.
 
-Each spectrum has a strictly increasing, nonuniform wavelength grid. The grids
-are shifted relative to each other, so discarding their coordinates loses useful
-information. The loader preserves every spectrum's original grid, verifies
-embedded/external labels, and records input SHA-256 hashes. `data_audit.json`
-contains the current validation result. Physical units were not supplied;
-predictions inherit the labels' original units.
+## ⚠️ What is (and isn't) in this dataset
 
-The eight-file legacy format is still supported when the updated archive is
-absent. Only that legacy 800-spectrum layout uses the first 800 of 1,000 pairs.
+You asked for Density, Temperature, Magnetic field, Redshift, Element, Charge state and Transition. **Only two of
+these are actually varied and labelled in the data:**
 
-## Results on the updated data
+| Parameter | In the data? | What I did |
+|---|---|---|
+| Density (ne), Temperature (Te) | ✅ the CSV in each zip | Predicted directly |
+| Charge state | ⚠️ not a label, but each spectrum stores the light from H-like, He-like and Li-like oxygen separately | Derived the **dominant stage** (classifier label) and the **photon share of each stage** |
+| Element | ❌ always oxygen (`Ox_K`, 550 eV window) | Nothing to learn |
+| Magnetic field, redshift | ❌ not present in any file | Not possible with this data |
+| Transition (n1, n2) | ❌ no per-line labels | Not possible with this data |
 
-The best tested pipeline fits a Voigt profile, then applies separate learned
-calibrations: a radial basis interpolator for density and a linear calibration
-of log Gaussian width for temperature. Selected using development data, these
-models achieved the following results on 200 held-out spectra:
+If B / redshift / per-line labels exist in another version of the data, the pipeline extends naturally. Add them to
+`targets.py` and the networks and forests pick them up.
 
-| Target | Median absolute percentage error | 90th-percentile error | Log-space R² |
-| --- | --- | --- | --- |
-| Density | 5.76% | 19.41% | 0.99728 |
-| Temperature | <0.001% | <0.001% | 1.00000 |
+## Results
 
-76% of density predictions were within 10% of the supplied values. Temperature
-was recovered to numerical precision for this noiseless simulation family.
-Neither result is an accuracy claim for measured spectra.
+All numbers are **mean absolute error on 2,000 held-out spectra** that no model saw in training
+(split by spectrum, so there is no leakage; a shuffled-label control scores at the "guess the middle" baseline).
+Full 25-cell table: [`results_table.md`](results_table.md).
 
-For comparison, density development-CV log10 RMSE was 0.118 for the selected
-fit-based model, 0.260 for the best screened random forest finalist, and 0.504
-for the best screened neural-network finalist. Temperature scores were
-approximately `1.15e-14`, `0.181`, and `0.155`, respectively. These comparisons
-use development CV rather than test outcomes to choose the final models.
-The search screened 62 density configurations and 53 temperature configurations.
-Complete results are in `artifacts/metrics.json`, `artifacts/benchmark.csv`, and
-`artifacts/evaluation.png`.
+![error vs SNR](figures/error_vs_snr.png)
 
-## Models and selection
+Density error (dex), Poisson noise only, plus the effect of adding white noise:
 
-The automatic search compares random forests, Extra Trees, gradient boosting,
-RBF support-vector regression, kernel ridge regression, ridge regression, small
-neural networks, and a constant baseline. It tests linear intensity, log intensity,
-22 peak/shape features, and log intensity augmented with those features.
-Raw spectra are interpolated onto a reference grid learned from the training
-fold; physical features are extracted directly on each native grid.
+| Poisson SNR (photons) | RF single | RF two-stage | RF one-for-all | **CNN (linear)** |
+|---|---|---|---|---|
+| 10 (100) | 0.160 | 0.162 | 0.169 | **0.113** |
+| 25 (625) | 0.069 | 0.071 | 0.071 | **0.053** |
+| 100 (10⁴) | 0.022 | 0.022 | 0.022 | **0.020** |
+| 300 (9·10⁴) | **0.011** | 0.011 | 0.013 | 0.013 |
+| 1000 (10⁶) | **0.008** | 0.009 | 0.011 | 0.012 |
 
-The data also supports a more specialized candidate: **fit a Voigt profile, then
-learn a calibration from its components to density and temperature**. Voigt
-profiles contain a Gaussian width, Lorentzian width, center, and amplitude. On
-inspected development spectra, the fitted profiles reproduce the supplied
-intensities to near numerical precision. The fitting step uses only wavelengths
-and intensities, never `ne_te` or the external labels.
+Temperature errors follow the same pattern and are about half as large (e.g. 0.036 dex for the CNN at SNR 25, 0.004 for the matched RF at SNR 1000).
+Charge-stage accuracy is **98.5–99.9 %** for every model and noise level.
 
-Temperature calibration learns a linear relationship between log Gaussian width
-and log temperature. Density candidates learn a natural-width baseline plus a
-polynomial, radial basis interpolator, or Gaussian-process mapping. An additional
-candidate learns a forward density-to-line mapping and numerically inverts it.
-No rest wavelength, natural width, temperature coefficient, or density coefficient
-is hardcoded from the dataset. Fit-based models reject inputs whose log-intensity
-fit RMSE exceeds 0.02, including incompatible multi-peak profiles.
+**Both noise types, side by side** (density error in dex, SNR_Poisson = 100 / 1000):
 
-Selection uses approximately 800 development spectra and reserves 200 for final
-testing. Three development folds screen all listed configurations; the best
-candidate per model family and the top two overall are compared on five
-development folds. Density and temperature choose their models independently,
-using log10 target RMSE. The selected models are evaluated on the reserved data,
-then refitted on all 1,000 spectra for deployment. Test results belong to the
-development-only fit, not the final refit. Split indices, configurations, fold
-scores, convergence warnings, and timings are saved.
+![heatmap](figures/heatmap_error.png)
 
-Exactly identical spectra, including their wavelength coordinates, are kept
-together across splits. Related simulations that are not duplicates need separate
-grouping information. `--split archive` applies only when multiple independent
-archives are available; it cannot evaluate this one-file dataset independently.
+- **Poisson noise is the main limit.** Error falls roughly as 1/SNR until the model-specific floor.
+- **White noise matters more as photons get plentiful**, because it becomes the dominant error. At Poisson SNR 25 even SNR_white = 25 costs only ~30 % extra error.
+  At Poisson SNR 1000 the forest's density error goes 0.008 → 0.017 (SNR_white 100) → 0.059 (SNR_white 10). The CNN is more tolerant (0.012 → 0.015 → 0.066).
+- **White noise alone** is the SNR_Poisson = 1000 row (10⁶ photons, so Poisson is negligible). Poisson alone is the "none" column.
+- The CNN handles all noise levels with **one** model. The "RF one-for-all" was also trained on mixed noise and gives up a little accuracy at high SNR compared with a forest retrained for each level.
 
-Results on these synthetic profiles measure interpolation within the supplied
-simulation family. They do not validate performance on noisy measurements,
-different atomic species/transitions, or parameter ranges outside training.
-Wavelength shifts can be extremely small, and measured spectra may not preserve
-the precision present here. The fit model's shape check does not establish that
-an unfamiliar spectrum has the same environmental calibration.
+Predicted vs. true (CNN, three noise levels):
 
-## Run
+![scatter](figures/predicted_vs_true.png)
 
-```sh
-cd "/Users/arnavjain/Downloads/GitHub/ml_lineshapes_fri26/dev/Arnav Jain"
-python3 -m venv .venv
-.venv/bin/python -m pip install -r requirements.txt
+What the data look like at those noise levels (linear and log y-axis):
 
-.venv/bin/python -m lineshape_ml audit --output data_audit.json
+![spectra](figures/example_spectra.png)
 
-# Full model search (default).
-.venv/bin/python -m lineshape_ml train --trees 300
+## Which model, and why
 
-# Restrict the comparison to random forests.
-.venv/bin/python -m lineshape_ml train --model random_forest --output-dir artifacts/forest
+1. **Single random forest** (matched: retrained at each noise level). Best when photons are plentiful (SNR ≥ 300). Fast, no tuning.
+2. **Two-stage random forest** (your idea): a classifier picks the dominant charge stage, then a specialist forest for that stage predicts ne and Te.
+   Tested three ways: soft-blended, hard routing, and *oracle* routing with the true stage.
+   All three match the single forest within ±0.003 dex. The classifier is ~99 % accurate, and even a perfect classifier does not help,
+   because one forest already learns the stage from the spectrum itself. The specialists also see 1.6–11× fewer training spectra each
+   (only 873 of 10,000 spectra are Li-like). It is kept in the code (`forest.TwoStageForest`) and is a fair result to report.
+3. **1D CNN, trained on fresh random noise every epoch.** Each epoch the clean training spectra are re-noised, so the network effectively sees
+   thousands of noise draws per spectrum. This is why it wins at low SNR, where forests overfit the particular noise they were given.
+   One model covers all noise levels (it is told the photon count N). The trade-off is a higher floor at very high SNR (0.012 vs 0.008 dex),
+   which round 2 showed is **not** simply under-training (see below).
 
-# Restrict to fit-based candidates and the constant baseline.
-.venv/bin/python -m lineshape_ml train --representations voigt_features \
-  --output-dir artifacts/voigt
+**Recommendation:** use the CNN + forest blend (round 2). If you need one simple model: the CNN for noisy data, a forest for clean data.
+If you want to extend the two-stage idea, specialise on something the single model finds hard (e.g. the low-SNR regime), not on charge stage.
+
+### Log vs. linear y-axis
+Random forests split on feature *rank*, so a log transform of intensity changes nothing (confirmed: identical errors to 3 decimals in a pre-test).
+For the CNN I trained both versions: **linear was equal at low SNR and clearly better at high SNR** (0.012 vs 0.034 dex at SNR 1000).
+The log version has to treat "empty bin" as a noise-dependent floor, which costs it precision. This is one training run per variant, so treat the
+high-SNR gap as likely rather than certain.
+
+## Round 2: can we do better? (longer-trained CNNs, ensembling, blending)
+
+Two ideas tested. To keep it honest, 1,000 of the 8,000 training spectra were held out as a **validation set**, where blend weights were chosen.
+The **test set was never used for choosing anything**. Every model below was trained on the remaining 7,000 spectra,
+including a re-trained copy of the original CNN, so the comparison is like for like.
+
+Average error over all 25 noise settings (density / temperature, dex; lower is better). Full table: [`results_round2.md`](results_round2.md).
+
+| Model | Density | Temperature |
+|---|---|---|
+| Random forest (retrained per noise level) | 0.0736 | 0.0410 |
+| CNN v1: original, 60 epochs | 0.0541 | 0.0343 |
+| CNN v2: 150 epochs | 0.0524 | 0.0334 |
+| CNN ensemble: two 150-epoch seeds | 0.0529 | 0.0328 |
+| **Ensemble + forest blend** | **0.0502** | **0.0314** |
+
+What this shows:
+- **Training the CNN 2.5× longer helped only slightly** (~3 % better). The earlier idea that the CNN's high-SNR gap was just under-training was wrong: at SNR 1000 the gap to the forest stayed (0.013 vs 0.009 dex).
+- **Averaging two CNN seeds did not help at high SNR** (0.016 there, no better than one model). Its errors there are systematic (the same in both networks), not random, so averaging can't remove them.
+  The likely cause is the CNN's input or training setup, not too little training. I have not tracked down which.
+- **Blending works.** The blend is best on average, ~7–8 % better than the CNN alone and ~30 % better than the forest alone.
+  It takes the forest's accuracy at high SNR (e.g. 0.008 / 0.004 dex at SNR 1000, no white noise) and the CNN's at low SNR. For density, the blend is at least as good as the better of the two in all 25 cells (in some it simply picks one model).
+  Benefits are smaller at low SNR, where it matches the CNN (e.g. 0.107 vs 0.107 dex at SNR 10).
+- **Caveats:** one run per model, test set of 2,000 spectra, and differences of ~0.001–0.002 dex between the top models are within what I'd expect from noise.
+  The blend needs a forest trained for the matching noise level, so it is not (yet) wired into `predict`, which uses the single CNN from round 1.
+  Code: `lineshape_ml/improve.py` (`python -m lineshape_ml.improve cnn v2 | rf | blend`).
+
+## How to run
+
+```bash
+cd "dev/Arnav Jain"
+python -m venv --system-site-packages .venv && .venv/bin/pip install -r requirements.txt   # once
+
+# 1) (optional) write noisy spectra to disk with the course script, configured in noise_inputs.txt
+.venv/bin/python add_noise.py
+
+# 2) reproduce all results (~25 min on a laptop; writes artifacts/results_*.json)
+.venv/bin/python -m lineshape_ml forest
+.venv/bin/python -m lineshape_ml cnn
+.venv/bin/python -m lineshape_ml report        # figures/ + results_table.md
+
+# 3) analyse spectra from add_noise.py output with the trained CNN
+.venv/bin/python -m lineshape_ml predict artifacts/noisy/batch13_Ox_K/snrP100_snrW100_s0 --n 6
 ```
 
-The local environment is already prepared. Python 3.12 or newer is supported.
-Training outputs are:
+Note: `predict` on `batch13` is an in-sample demo (those spectra were in training). For an honest check use `report`, which only scores held-out spectra.
 
-| File in `artifacts/` | Purpose |
-| --- | --- |
-| `model.joblib` | Selected models refitted on all 1,000 spectra; use for new predictions |
-| `evaluation_model.joblib` | Selected models fitted on development spectra; reproduces held-out predictions |
-| `metrics.json` | Complete model comparison, test metrics, sample IDs, splits, and input hashes |
-| `benchmark.csv` | Screening and final cross-validation scores in a portable table |
-| `evaluation.png` | Held-out prediction plots and model-family comparisons |
+## Files
 
-The evaluation includes native-unit MAE/RMSE/R², log-space RMSE/R², median and
-90th-percentile absolute percentage errors, the fraction within 10%, and median
-multiplicative error. Read log metrics alongside native metrics because density
-spans almost nine orders of magnitude.
+| File | Purpose |
+|---|---|
+| `add_noise.py`, `noise_inputs.txt` | Course noise script, paths changed to this repo (reads the zips directly). Currently set to batch13, SNR 25/100 to keep output small; use `files: all` for everything |
+| `lineshape_ml/data.py` | Reads the 10 zips → one cached array file |
+| `lineshape_ml/noise.py` | Calls `add_noise()` from the script (same noise model), plus random-noise-level sampling for training |
+| `lineshape_ml/features.py` | Rebin → normalise → linear / sqrt / log y-axis |
+| `lineshape_ml/forest.py` | Single and two-stage random forests |
+| `lineshape_ml/cnn.py` | Multi-task 1D CNN |
+| `lineshape_ml/run.py`, `report.py`, `predict.py` | Experiments, figures, inference |
 
-## Predict
+## Details and limitations
 
-Inputs must contain linear intensity and the original wavelength coordinates.
-Use a single `(bins, 2)` x/intensity `.npy`, `(2, bins)` `.npy`, or a named `.npz`
-with `intensity` of shape `(samples, bins)` and `x` of shape `(bins,)` or
-`(samples, bins)`. The archive's `lines` layout is also accepted. Keep the 500
-intensity bins used by this saved model. Different per-spectrum grids are
-supported when every row has matching, increasing coordinates.
-
-```sh
-.venv/bin/python -m lineshape_ml predict \
-  --model artifacts/model.joblib --input /path/to/spectrum.npy
-
-.venv/bin/python -m lineshape_ml predict \
-  --model artifacts/model.joblib --input /path/to/batch.npz --samples 10 \
-  --output artifacts/predictions.json
-
-# Runnable example from the held-out set; compare with example_truth.json.
-.venv/bin/python -m lineshape_ml predict \
-  --model artifacts/evaluation_model.joblib --input artifacts/example_spectrum.npz
-```
-
-The saved pipeline performs its chosen feature extraction and intensity
-transformation. Prediction does not use labels embedded in an input archive.
-Load only trusted `.joblib` files, since deserialization can execute code.
-
-## Other requested parameters
-
-The updated files provide density and temperature labels only. Magnetic field,
-redshift, element, charge state, and transition currently return `null` with
-status `missing_training_labels`. Filename-derived guesses are not assigned.
-
-To train these parameters, pass `--metadata /path/to/labels.csv`. For the updated
-dataset this CSV must contain 1,000 rows, with `sample_index` containing each
-integer 0 through 999 once, and any complete columns below:
-
-| Columns | Treatment |
-| --- | --- |
-| `magnetic_field`, `redshift` | Separate continuous regressions |
-| `element`, `charge_state` | Separate classifiers; charge states must be nonnegative integers |
-| `n1`, `n2` | Joint classification of the transition pair; provide both columns |
-
-A categorical label constant across all rows is reported as `constant_label`,
-which describes an assumption of the dataset rather than learned discrimination.
-Shuffled metadata rows are aligned by `sample_index`.
-
-The supplied slide's indicator mapping remains the guide for physical features:
-
-| Parameter | Suggested indicators |
-| --- | --- |
-| Density | Width, peak-center shift |
-| Temperature | Width, relative peak heights |
-| Magnetic field | Width, shift, peak count |
-| Redshift | Peak-center shift |
-| Element | Peak wavelengths, relative heights |
-| Charge state | Peak wavelengths, peak count |
-| Transition | Peak wavelengths, count, relative heights |
-
-The slide does not specify units, reference wavelengths, quantitative width
-definitions, or per-spectrum labels. The implemented generic features include
-prominence-based widths, intensity-weighted moments computed with nonuniform
-grid integration, peak counts, relative heights, and training-derived center
-offsets. References fitted from training data are not physical rest wavelengths.
-
-## Verification and references
-
-```sh
-.venv/bin/python -m unittest discover -s tests -v
-```
-
-20 tests passed, covering current/legacy alignment, use of all 1,000 new pairs,
-label-shuffling rejection, native-grid widths and shifts, duplicate grouping,
-linear/log/model comparisons, held-out splits, known Voigt parameter recovery,
-amplitude invariance, saved-model inference, and rejection of incompatible
-multi-peak inputs by the fit-based model.
-
-Implementation references: [SciPy Voigt profile](https://docs.scipy.org/doc/scipy/reference/generated/scipy.special.voigt_profile.html),
-[Gaussian processes](https://scikit-learn.org/stable/modules/gaussian_process.html),
-[kernel ridge regression](https://scikit-learn.org/stable/modules/kernel_ridge.html),
-[neural networks](https://scikit-learn.org/stable/modules/neural_networks_supervised.html),
-and [cross-validation](https://scikit-learn.org/stable/modules/cross_validation.html).
+- **Noise model**: exactly `add_noise.py`: Poisson at N = SNR_P² photons, then white noise with σ/bin = N / (SNR_W · √2621). White noise "alone" uses N = 10⁶.
+- **Features**: bins summed within each window by 4 (forests) or 2 (CNN), divided by N.
+- **Split**: 8,000 train / 2,000 test, stratified by dominant stage. Each noise level uses one noise draw of the test set.
+- **Stage label / shares**: derived from the per-ion components stored in each file (photons inside the two windows). They are not given as labels by the data.
+- **Not tested**: parameters outside the training ranges, real instrument data, different noise models, multiple random seeds. The CNN was only lightly tuned (see round 2).
